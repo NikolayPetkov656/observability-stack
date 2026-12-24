@@ -1,0 +1,10 @@
+# Lets other servers send data here. Use only on a PRIVATE address: these
+# doors have no password. The firewall must allow only our app servers.
+# Turn on in .env:  COMPOSE_FILE=compose.yaml:compose.receive.yaml  and  PRIVATE_IP
+services:
+  loki:
+    ports: ["${PRIVATE_IP:?the private address of this server}:3100:3100"]
+  prometheus:
+    ports: ["${PRIVATE_IP:?the private address of this server}:9090:9090"]
+  tempo:
+    ports: ["${PRIVATE_IP:?the private address of this server}:4317:4317"]

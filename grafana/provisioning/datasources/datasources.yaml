@@ -1,0 +1,34 @@
+# Connects Grafana to the three stores at startup, so there is nothing to click.
+apiVersion: 1
+datasources:
+  - name: Loki
+    uid: loki
+    type: loki
+    url: http://loki:3100
+    isDefault: true
+    jsonData:
+      derivedFields:           # log line -> its trace
+        - name: Trace
+          matcherRegex: '"trace_id": "(\w+)"'
+          datasourceUid: tempo
+          url: '$${__value.raw}'
+          urlDisplayLabel: Open trace
+
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    url: http://prometheus:9090
+    jsonData:
+      timeInterval: 15s          # must match Alloy's scrape_interval
+
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    url: http://tempo:3200
+    jsonData:
+      tracesToLogsV2:          # trace -> its log lines
+        datasourceUid: loki
+        spanStartTimeShift: '-5m'
+        spanEndTimeShift: '5m'
+        customQuery: true
+        query: '{service_name=~".+"} |= "$${__trace.traceId}"'

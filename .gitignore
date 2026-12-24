@@ -1,0 +1,7 @@
+.env
+.venv/
+.idea/
+backups/
+*.tfstate
+*.tfstate.*
+*.tfvars

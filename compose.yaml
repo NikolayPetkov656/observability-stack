@@ -1,0 +1,148 @@
+# Logs:     containers -> Alloy -> Loki       -> Grafana
+# Metrics:  containers -> Alloy -> Prometheus -> Grafana
+# Traces:   apps       -> Alloy -> Tempo      -> Grafana
+# Alerts:   Prometheus -> Alertmanager -> Discord, email
+name: observability
+
+# For every container:
+# - its log file has a maximum size, so Docker can never fill the disk
+# - programs inside can never gain more rights than they started with
+# mem_limit (below): one greedy container gets restarted, the rest keep running.
+x-defaults: &defaults
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+# The three demo services share one image and these settings.
+x-demo: &demo
+  <<: *defaults
+  mem_limit: 128m
+  build: ./demo-app
+  image: observability-demo
+  init: true
+  labels: { metrics.port: "8000" }
+  networks: [apps]
+
+services:
+  # Stores the logs. No published port: only other containers can reach it.
+  loki:
+    <<: *defaults
+    mem_limit: 512m
+    image: grafana/loki:3.7.11
+    command: ["-config.file=/etc/loki/config.yaml"]
+    labels: { metrics.port: "3100" }
+    volumes:
+      - ./loki/config.yaml:/etc/loki/config.yaml:ro
+      - loki-data:/loki
+    networks: [monitoring]
+
+  # Stores the metrics. No published port, like Loki.
+  prometheus:
+    <<: *defaults
+    mem_limit: 512m
+    image: prom/prometheus:v3.13.7
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-remote-write-receiver
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    networks: [monitoring]
+
+  # Stores the traces: the path of each request through the services.
+  tempo:
+    <<: *defaults
+    mem_limit: 768m
+    image: grafana/tempo:3.1.2
+    command: ["-target=all", "-config.file=/etc/tempo/tempo.yaml"]
+    labels: { metrics.port: "3200" }
+    volumes:
+      - ./tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo-data:/var/tempo
+    networks: [monitoring]
+
+  # Sends alerts to Discord and email, and a heartbeat to an outside service.
+  alertmanager:
+    <<: *defaults
+    mem_limit: 128m
+    image: prom/alertmanager:v0.35.1
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        sed -e "s/ALERT_EMAIL/$$ALERT_EMAIL/" -e "s/SMTP_SERVER/$$SMTP_SERVER/" \
+          /etc/alertmanager/alertmanager.yml > /tmp/alertmanager.yml &&
+        exec /bin/alertmanager --config.file=/tmp/alertmanager.yml --storage.path=/alertmanager
+    environment:
+      ALERT_EMAIL: ${ALERT_EMAIL:?set this in .env}
+      SMTP_SERVER: ${SMTP_SERVER:-smtp.gmail.com:587}
+    secrets: [discord_webhook, smtp_password, heartbeat_url]
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro
+      - alertmanager-data:/alertmanager
+    networks: [monitoring]
+
+  # The collector, shared with every other server: see compose.app-server.yaml.
+  docker-proxy:
+    extends: { file: compose.app-server.yaml, service: docker-proxy }
+  container-metrics:
+    extends: { file: compose.app-server.yaml, service: container-metrics }
+  alloy:
+    extends: { file: compose.app-server.yaml, service: alloy }
+    networks: [monitoring]
+    depends_on: [loki, prometheus, tempo]
+
+  # The website you look at. 127.0.0.1 = reachable from this machine only.
+  grafana:
+    <<: *defaults
+    mem_limit: 768m
+    image: grafana/grafana:13.4.1
+    ports: ["127.0.0.1:${GRAFANA_PORT:-3000}:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set this in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    networks: [monitoring]
+    depends_on: [loki, prometheus, tempo]
+
+  # Pretend shop, since there are no real apps yet:
+  # demo-app -> demo-catalog (database is sometimes slow)
+  #          -> demo-payment (provider sometimes fails)
+  demo-app:
+    <<: *demo
+    environment: { OTEL_SERVICE_NAME: demo-app, OTEL_EXPORTER_OTLP_ENDPOINT: "http://alloy:4318", VISITORS: "${VISITORS:-1}" }
+    depends_on: [demo-catalog, demo-payment]
+
+  demo-catalog:
+    <<: *demo
+    command: ["python", "-u", "catalog.py"]
+    environment: { OTEL_SERVICE_NAME: demo-catalog, OTEL_EXPORTER_OTLP_ENDPOINT: "http://alloy:4318" }
+
+  demo-payment:
+    <<: *demo
+    command: ["python", "-u", "payment.py"]
+    environment: { OTEL_SERVICE_NAME: demo-payment, OTEL_EXPORTER_OTLP_ENDPOINT: "http://alloy:4318" }
+
+networks:
+  monitoring:
+  apps:
+  docker-api: { internal: true }
+
+volumes:
+  loki-data:
+  prometheus-data:
+  tempo-data:
+  alertmanager-data:
+  alloy-data:
+  grafana-data:
+
+secrets:
+  discord_webhook: { environment: DISCORD_WEBHOOK_URL }
+  smtp_password: { environment: SMTP_PASSWORD }
+  heartbeat_url: { environment: HEARTBEAT_URL }

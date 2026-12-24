@@ -1,0 +1,5 @@
+{{ define "title" }}{{ if eq .Status "resolved" }}✅ Fixed{{ else if eq .CommonLabels.severity "critical" }}🔴 Act now{{ else }}🟡 Look soon{{ end }}: {{ (index .Alerts 0).Annotations.summary }}{{ if gt (len .Alerts) 1 }} and others{{ end }}{{ end }}
+
+{{ define "body" }}{{ range .Alerts }}{{ .Annotations.summary }}
+{{ if eq .Status "firing" }}What to do: {{ .Annotations.action }}
+{{ end }}{{ end }}{{ end }}

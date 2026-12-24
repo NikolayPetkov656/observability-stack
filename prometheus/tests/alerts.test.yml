@@ -1,0 +1,85 @@
+# Run:  docker compose exec prometheus promtool test rules /etc/prometheus/tests/alerts.test.yml
+rule_files: [../alerts.yml]
+evaluation_interval: 1m
+tests:
+  - name: healthy system stays silent, also when one of two servers is removed
+    interval: 1m
+    input_series:
+      - { series: 'up{job="demo-app",host="a"}', values: '1x30' }
+      - { series: 'up{job="demo-app",host="b"}', values: '1x10 _x20' }
+      - { series: 'up{job="demo-catalog"}', values: '1x30' }
+      - { series: 'up{job="demo-payment"}', values: '1x30' }
+      - { series: 'up{job="loki"}', values: '1x30' }
+      - { series: 'up{job="tempo"}', values: '1x30' }
+      - { series: 'up{job="container-metrics"}', values: '1x30' }
+      - { series: 'up{job="server",host="a"}', values: '1x30' }
+      - { series: 'node_filesystem_size_bytes{host="a"}', values: '100x30' }
+      - { series: 'http_requests_total{job="demo-app",status="200"}', values: '0+95x30' }
+      - { series: 'http_requests_total{job="demo-app",status="500"}', values: '0+5x30' }
+      - { series: 'container_restarts{container="c",host="a"}', values: '5x10 0x20' }
+    alert_rule_test:
+      - { eval_time: 25m, alertname: AppDown }
+      - { eval_time: 25m, alertname: ManyFailures }
+      - { eval_time: 14m, alertname: AppKeepsCrashing }
+      - { eval_time: 25m, alertname: MonitoringBroken }
+
+  - name: app disappears
+    interval: 1m
+    input_series:
+      - { series: 'up{job="demo-app"}', values: '1x5 stale' }
+      - { series: 'up{job="demo-catalog"}', values: '1x30' }
+      - { series: 'up{job="demo-payment"}', values: '1x30' }
+    alert_rule_test:
+      - { eval_time: 7m, alertname: AppDown }
+      - eval_time: 9m
+        alertname: AppDown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: demo-app }
+            exp_annotations: { summary: "demo-app is down", action: "Check: docker compose ps, then its last logs." }
+
+  - name: one of two servers stops reporting its disk
+    interval: 1m
+    input_series:
+      - { series: 'up{job="loki"}', values: '1x30' }
+      - { series: 'up{job="tempo"}', values: '1x30' }
+      - { series: 'up{job="container-metrics"}', values: '1x30' }
+      - { series: 'up{job="server",host="a"}', values: '1x30' }
+      - { series: 'up{job="server",host="b"}', values: '1x30' }
+      - { series: 'node_filesystem_size_bytes{host="a"}', values: '100x30' }
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: MonitoringBroken
+        exp_alerts:
+          - exp_labels: { severity: critical, job: server, host: b }
+            exp_annotations:
+              summary: "Part of the monitoring is down"
+              action: "Check: docker compose ps (loki, tempo, alloy, container-metrics)."
+
+  - name: everything goes wrong
+    interval: 1m
+    input_series:
+      - { series: 'up{job="demo-app",host="a"}', values: '0x30' }
+      - { series: 'up{job="demo-catalog"}', values: '1x30' }
+      - { series: 'up{job="demo-payment"}', values: '1x30' }
+      - { series: 'http_requests_total{job="shop",status="200"}', values: '0+80x30' }
+      - { series: 'http_requests_total{job="shop",status="500"}', values: '0+20x30' }
+      - { series: 'http_request_duration_seconds_bucket{job="shop",le="3"}', values: '0+50x30' }
+      - { series: 'http_request_duration_seconds_bucket{job="shop",le="5"}', values: '0+100x30' }
+      - { series: 'http_request_duration_seconds_bucket{job="shop",le="+Inf"}', values: '0+100x30' }
+      - { series: 'container_restarts{container="c",host="a"}', values: '0+1x30' }
+      - { series: 'node_filesystem_avail_bytes{host="a"}', values: '10x30' }
+      - { series: 'node_filesystem_size_bytes{host="a"}', values: '100x30' }
+      - { series: 'node_memory_MemAvailable_bytes{host="a"}', values: '5x30' }
+      - { series: 'node_memory_MemTotal_bytes{host="a"}', values: '100x30' }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 25m
+        exp_samples:
+          - { labels: '{alertname="AppDown"}', value: 1 }
+          - { labels: '{alertname="ManyFailures"}', value: 1 }
+          - { labels: '{alertname="AppSlow"}', value: 1 }
+          - { labels: '{alertname="AppKeepsCrashing"}', value: 1 }
+          - { labels: '{alertname="DiskAlmostFull"}', value: 1 }
+          - { labels: '{alertname="MemoryAlmostFull"}', value: 1 }
+          - { labels: '{alertname="MonitoringBroken"}', value: 1 }
+          - { labels: '{alertname="ImAlive"}', value: 1 }

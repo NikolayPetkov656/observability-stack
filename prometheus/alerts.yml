@@ -1,0 +1,82 @@
+# Alert only when a person must act.
+# critical = Discord + email,  warning = Discord only.
+groups:
+  - name: apps
+    rules:
+      # Counts all copies together: removing one server is not an outage.
+      # New app? Add an "or absent(...)" line for it, and its name to the last line.
+      - alert: AppDown
+        expr: |
+          absent(up{job="demo-app"})
+            or absent(up{job="demo-catalog"})
+            or absent(up{job="demo-payment"})
+            or sum by (job) (up{job=~"demo-app|demo-catalog|demo-payment"}) == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} is down"
+          action: "Check: docker compose ps, then its last logs."
+
+      - alert: ManyFailures
+        expr: |
+          sum by (job) (rate(http_requests_total{status=~"5.."}[5m]))
+            / sum by (job) (rate(http_requests_total[5m])) > 0.10
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }}: {{ $value | humanizePercentage }} of requests fail"
+          action: "Read 'Latest errors' on the dashboard."
+
+      - alert: AppSlow
+        expr: histogram_quantile(0.95, sum by (job, le) (rate(http_request_duration_seconds_bucket[5m]))) > 3
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }} is slow: 5% of requests take over {{ $value | humanizeDuration }}"
+          action: "Look for slow queries in the logs."
+
+      - alert: AppKeepsCrashing
+        expr: increase(container_restarts[15m]) >= 3
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.container }} on {{ $labels.host }} keeps crashing"
+          action: "Read its logs from just before the restart."
+
+  - name: servers
+    rules:
+      - alert: DiskAlmostFull
+        expr: 1 - node_filesystem_avail_bytes / node_filesystem_size_bytes > 0.85
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Disk on {{ $labels.host }} is {{ $value | humanizePercentage }} full"
+          action: "Free space or make the disk bigger."
+
+      - alert: MemoryAlmostFull
+        expr: 1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes > 0.90
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Memory on {{ $labels.host }} is {{ $value | humanizePercentage }} full"
+          action: "See which container uses the most on the dashboard."
+
+  - name: monitoring
+    rules:
+      # Last line: a server that does not report its disk could fill up unseen.
+      - alert: MonitoringBroken
+        expr: |
+          absent(up{job="loki"} == 1)
+            or absent(up{job="tempo"} == 1)
+            or absent(up{job="container-metrics"} == 1)
+            or absent(up{job="server"} == 1)
+            or (up{job="server"} == 1 unless on (host) node_filesystem_size_bytes)
+        for: 3m
+        labels: { severity: critical }
+        annotations:
+          summary: "Part of the monitoring is down"
+          action: "Check: docker compose ps (loki, tempo, alloy, container-metrics)."
+
+      # Always on. Sent to an outside service, which warns us when it STOPS.
+      - alert: ImAlive
+        expr: vector(1)
+        labels: { severity: heartbeat }

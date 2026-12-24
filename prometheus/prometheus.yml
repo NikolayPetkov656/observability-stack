@@ -1,0 +1,17 @@
+# Prometheus only stores. Alloy pushes metrics in, so new servers
+# never have to be registered here.
+storage:
+  tsdb:
+    retention:                 # whichever limit is reached first wins
+      time: 90d
+      size: 10GB
+    out_of_order_time_window: 10m   # accept late data after a network hiccup
+
+global:
+  evaluation_interval: 15s     # how often alert rules are checked
+
+rule_files: [/etc/prometheus/alerts.yml]
+
+alerting:
+  alertmanagers:
+    - static_configs: [{ targets: ["alertmanager:9093"] }]

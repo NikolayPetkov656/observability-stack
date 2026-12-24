@@ -1,0 +1,59 @@
+# The collector. Alone, it is all an EXTRA server needs: it collects there
+# and sends everything to the monitoring server (compose.yaml, which reuses it).
+#   docker compose -f compose.app-server.yaml up -d --build
+name: observability-collector
+
+x-defaults: &defaults
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  # Access to Docker's socket equals root on the machine. This proxy lets
+  # Alloy read container info and logs, and refuses everything else.
+  docker-proxy:
+    <<: *defaults
+    mem_limit: 64m
+    image: tecnativa/docker-socket-proxy:v0.5.0
+    environment: { CONTAINERS: 1, NETWORKS: 1, LOG_LEVEL: warning }
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-api]
+
+  # Reports CPU, memory, network and restarts of every container.
+  container-metrics:
+    <<: *defaults
+    mem_limit: 128m
+    build: ./container-metrics
+    init: true
+    environment: { DOCKER_URL: "http://docker-proxy:2375" }
+    labels: { metrics.port: "8000" }
+    networks: [docker-api]
+    depends_on: [docker-proxy]
+
+  # Runs on every server and pushes logs, metrics and traces out.
+  alloy:
+    <<: *defaults
+    mem_limit: 384m
+    image: grafana/alloy:v1.23.0
+    command: ["run", "--storage.path=/var/lib/alloy/data", "--disable-reporting", "/etc/alloy/config.alloy"]
+    environment:
+      HOST_NAME: ${HOST_NAME:-local}
+      LOKI_URL: ${LOKI_URL:-http://loki:3100}
+      PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
+      TEMPO_ADDRESS: ${TEMPO_ADDRESS:-tempo:4317}
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - alloy-data:/var/lib/alloy/data
+      - /proc:/host/proc:ro    # CPU and memory counters
+    networks: [docker-api, apps]
+    depends_on: [docker-proxy]
+
+networks:
+  apps:
+  docker-api: { internal: true }
+
+volumes:
+  alloy-data:

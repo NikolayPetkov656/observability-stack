@@ -1,0 +1,158 @@
+// 1. Ask Docker which containers exist. New ones are picked up automatically.
+discovery.docker "containers" {
+  host             = "tcp://docker-proxy:2375"
+  refresh_interval = "5s" // default is 1 minute, which misses short-lived containers
+}
+
+// 2. Turn Docker's details into labels we can search by.
+//    Keep labels few: every new combination costs Loki memory.
+discovery.relabel "containers" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service_name"
+  }
+}
+
+// 3. Read the logs.
+loki.source.docker "containers" {
+  host       = "tcp://docker-proxy:2375"
+  targets    = discovery.relabel.containers.output
+  labels     = { host = sys.env("HOST_NAME") }
+  forward_to = [loki.write.default.receiver]
+}
+
+// 4. Push them to Loki.
+loki.write "default" {
+  endpoint {
+    url = sys.env("LOKI_URL") + "/loki/api/v1/push"
+  }
+}
+
+// ---------- METRICS ----------
+
+// 5. This server's own CPU, memory and disk.
+prometheus.exporter.unix "server" {
+  procfs_path    = "/host/proc"
+  // Alloy's data volume sits on the server's disk, so measuring it measures
+  // the disk, without giving Alloy access to the server's files.
+  rootfs_path    = "/var/lib/alloy/data"
+  set_collectors = ["cpu", "meminfo", "filesystem", "loadavg", "diskstats"]
+
+  filesystem {
+    mount_points_exclude = "^/.+"
+  }
+}
+
+discovery.relabel "server" {
+  targets = prometheus.exporter.unix.server.targets
+
+  rule {
+    target_label = "job"
+    replacement  = "server"
+  }
+  rule {
+    target_label = "instance"
+    replacement  = sys.env("HOST_NAME")
+  }
+}
+
+// 6. Apps opt in with a Docker label:  metrics.port: "8000"
+discovery.relabel "apps" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_label_metrics_port"]
+    regex         = "\\d+"
+    action        = "keep"
+  }
+  rule {
+    source_labels = ["__meta_docker_network_ip", "__meta_docker_container_label_metrics_port"]
+    separator     = ":"
+    target_label  = "__address__"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "job"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "instance"
+  }
+}
+
+// 7. Collect every 15 seconds and push to Prometheus.
+prometheus.scrape "all" {
+  targets         = array.concat(discovery.relabel.server.output, discovery.relabel.apps.output)
+  scrape_interval = "15s"
+  forward_to      = [prometheus.relabel.trim.receiver]
+}
+
+// Loki and Tempo report thousands of details about themselves. Keep only the basics.
+prometheus.relabel "trim" {
+  forward_to = [prometheus.remote_write.default.receiver]
+
+  rule {
+    source_labels = ["job", "__name__"]
+    regex         = "(loki|tempo);.*_bucket"
+    action        = "drop"
+  }
+}
+
+prometheus.remote_write "default" {
+  external_labels = { host = sys.env("HOST_NAME") }
+
+  endpoint {
+    url = sys.env("PROMETHEUS_URL") + "/api/v1/write"
+  }
+}
+
+// ---------- TRACES ----------
+
+// 8. Apps send traces here (http://alloy:4318). We note which server
+//    they came from, bundle them, and pass them on to Tempo.
+otelcol.receiver.otlp "apps" {
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+
+  output {
+    traces = [otelcol.processor.transform.server.input]
+  }
+}
+
+otelcol.processor.transform "server" {
+  error_mode = "ignore"
+
+  trace_statements {
+    context    = "resource"
+    statements = [string.format("set(attributes[\"host.name\"], \"%s\")", sys.env("HOST_NAME"))]
+  }
+
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = sys.env("TEMPO_ADDRESS")
+
+    tls {
+      insecure = true // private network only
+    }
+  }
+}

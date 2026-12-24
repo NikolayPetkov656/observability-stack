@@ -1,0 +1,10 @@
+# Dashboards live as files in grafana/dashboards, so they can be rebuilt anywhere.
+apiVersion: 1
+providers:
+  - name: files
+    type: file
+    # Above 10, Grafana re-reads the folder on a timer. At 10 or below it waits
+    # for file-change signals, which never arrive for Windows folders in WSL.
+    updateIntervalSeconds: 15
+    options:
+      path: /etc/grafana/dashboards
